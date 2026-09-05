@@ -1,0 +1,166 @@
+#!/bin/bash
+set -euo pipefail
+
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+CODEX_BIN="$HOME/.local/bin/codex"
+CONFIG="$CODEX_HOME/config.toml"
+CATALOG="$CODEX_HOME/codex-router-models.json"
+ROUTER_LABEL="com.nar.codex-model-router"
+OFFICIAL_MODEL="gpt-5.6-sol"
+CODEX_APP="/Applications/ChatGPT.app"
+
+current_mode() {
+  awk '
+    /^\[/ { exit }
+    /^[[:space:]]*model_provider[[:space:]]*=/ {
+      if ($0 ~ /"openai-router"/) print "mixed"
+      exit
+    }
+  ' "$CONFIG" | head -n 1
+}
+
+mode="$(current_mode)"
+mode="${mode:-official}"
+action="${1:-toggle}"
+
+if [[ "$action" == "status" ]]; then
+  printf '%s\n' "$mode"
+  exit 0
+fi
+
+if [[ "$action" == "toggle" ]]; then
+  if [[ "$mode" == "mixed" ]]; then
+    target="official"
+  else
+    target="mixed"
+  fi
+elif [[ "$action" == "official" || "$action" == "mixed" ]]; then
+  target="$action"
+else
+  printf '不支持的模式：%s\n' "$action" >&2
+  exit 2
+fi
+
+if [[ ! -f "$CONFIG" ]]; then
+  printf '找不到 Codex 配置：%s\n' "$CONFIG" >&2
+  exit 1
+fi
+
+if [[ ! -x "$CODEX_BIN" ]]; then
+  printf '找不到 Codex CLI：%s\n' "$CODEX_BIN" >&2
+  exit 1
+fi
+
+if [[ "$target" == "mixed" && ! -f "$CATALOG" ]]; then
+  printf '找不到混合模型目录：%s\n' "$CATALOG" >&2
+  exit 1
+fi
+
+if [[ "${CODEX_MODE_TOGGLE_NO_RESTART:-0}" != "1" && ! -d "$CODEX_APP" ]]; then
+  printf '找不到 Codex：%s\n' "$CODEX_APP" >&2
+  exit 1
+fi
+
+timestamp="$(date +%Y%m%d-%H%M%S)"
+backup_dir="$CODEX_HOME/backups/raycast-mode-toggle/$timestamp"
+mkdir -p "$backup_dir"
+cp "$CONFIG" "$backup_dir/config.toml"
+
+body_file="$(mktemp "$CODEX_HOME/config.toml.body.XXXXXX")"
+candidate="$(mktemp "$CODEX_HOME/config.toml.candidate.XXXXXX")"
+validation_home="$(mktemp -d /tmp/codex-mode-toggle.XXXXXX)"
+cleanup() {
+  rm -f "$body_file" "$candidate"
+  rm -rf "$validation_home"
+}
+trap cleanup EXIT
+
+awk '
+  BEGIN { in_section = 0 }
+  /^\[/ { in_section = 1 }
+  !in_section && /^[[:space:]]*(model|model_provider|model_catalog_json)[[:space:]]*=/ { next }
+  { print }
+' "$CONFIG" > "$body_file"
+
+if [[ "$target" == "mixed" ]]; then
+  {
+    printf 'model_catalog_json = "%s"\n' "$CATALOG"
+    printf 'model_provider = "openai-router"\n'
+    printf 'model = "%s"\n\n' "$OFFICIAL_MODEL"
+    awk 'BEGIN { blank = 1 } { if (blank && $0 == "") next; blank = 0; print }' "$body_file"
+  } > "$candidate"
+else
+  {
+    printf 'model = "%s"\n\n' "$OFFICIAL_MODEL"
+    awk 'BEGIN { blank = 1 } { if (blank && $0 == "") next; blank = 0; print }' "$body_file"
+  } > "$candidate"
+fi
+
+cp "$candidate" "$validation_home/config.toml"
+validation_output="$(CODEX_HOME="$validation_home" "$CODEX_BIN" features list 2>&1)"
+if [[ $? -ne 0 ]]; then
+  printf '配置校验失败，未修改正式配置。错误信息：\n%s\n' "$validation_output" >&2
+  exit 1
+fi
+install -m 600 "$candidate" "$CONFIG"
+
+if [[ "$target" == "mixed" ]]; then
+  expected_provider="openai-router"
+  if [[ "${CODEX_MODE_TOGGLE_NO_RESTART:-0}" != "1" ]]; then
+    launchctl kickstart -k "gui/$(id -u)/$ROUTER_LABEL" >/dev/null 2>&1 || true
+  fi
+  message="已切换到混合模型模式"
+else
+  expected_provider="openai"
+  message="已切换到官方订阅模式"
+fi
+
+if [[ "${CODEX_MODE_TOGGLE_NO_RESTART:-0}" == "1" ]]; then
+  printf '%s；已跳过重启。\n' "$message"
+  exit 0
+fi
+
+osascript -e 'tell application id "com.openai.codex" to quit' >/dev/null 2>&1 || true
+for _ in {1..40}; do
+  if ! pgrep -x ChatGPT >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+
+if pgrep -x ChatGPT >/dev/null 2>&1; then
+  printf 'Codex 未能完全退出，已停止切换，避免数据库正在使用时改索引。\n' >&2
+  exit 1
+fi
+
+osascript -e 'tell application id "com.bigpizzav3.codexplusplus" to quit' >/dev/null 2>&1 || true
+pkill -x CodexPlusPlus >/dev/null 2>&1 || true
+for _ in {1..40}; do
+  if ! pgrep -x CodexPlusPlus >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+
+if pgrep -x CodexPlusPlus >/dev/null 2>&1; then
+  printf 'Codex++ 未能退出，已停止启动，避免后台注入重试。\n' >&2
+  exit 1
+fi
+
+open -na "$CODEX_APP"
+
+codex_started=0
+for _ in {1..60}; do
+  if pgrep -x ChatGPT >/dev/null 2>&1; then
+    codex_started=1
+    break
+  fi
+  sleep 0.25
+done
+
+if [[ "$codex_started" != "1" ]]; then
+  printf '%s；但 Codex 没有正常启动。\n' "$message" >&2
+  exit 1
+fi
+
+printf '%s；历史对话索引已同步，Codex 已启动。\n' "$message"
