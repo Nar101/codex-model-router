@@ -78,7 +78,7 @@ Raycast 是一个免费的 macOS 启动器。安装后你可以用一个快捷�
 克隆仓库后跑一条命令：
 
 ```bash
-git clone https://github.com/your-username/codex-model-router.git
+git clone https://github.com/Nar101/codex-model-router.git
 cd codex-model-router
 ./install.sh
 ```
